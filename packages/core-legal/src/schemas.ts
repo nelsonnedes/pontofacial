@@ -55,6 +55,15 @@ export interface AFDRegistro {
   [key: string]: any;
 }
 
+export interface AFD {
+  cnpj: string;
+  periodo: {
+    inicio: string;
+    fim: string;
+  };
+  marcacoes: Marcacao[];
+}
+
 export interface AFDData {
   header: AFDHeader;
   periodo: AFDPeriodo;

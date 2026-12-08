@@ -157,12 +157,12 @@ export default function AdminRegistrosPage() {
     try {
       console.log('📋 Carregando registros para revisão...');
       
-      // Buscar registros recentes de marcações. O filtro fica no cliente para
-      // que registros server-side sem campo status não desapareçam da revisão.
-      const marcacoesRef = collection(db, 'marcacoes');
-      const q = query(marcacoesRef);
-      const querySnapshot = await getDocs(q);
-      const rawRecords = querySnapshot.docs.map((docSnap) => ({
+      // Buscar registros canônicos (timeRecords), com fallback para base legada (marcacoes)
+      let rawDocs = (await getDocs(query(collection(db, 'timeRecords')))).docs;
+      if (rawDocs.length === 0) {
+        rawDocs = (await getDocs(query(collection(db, 'marcacoes')))).docs;
+      }
+      const rawRecords = rawDocs.map((docSnap) => ({
         id: docSnap.id,
         data: docSnap.data()
       }));

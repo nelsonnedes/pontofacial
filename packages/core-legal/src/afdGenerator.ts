@@ -1,4 +1,4 @@
-import { crc16KermitHex } from './crc16Kermit'
+import { crc16KermitHex } from './afd671'
 import type { AFD, Marcacao } from './schemas'
 import type { LayoutAFD } from './afdLayout'
 import { LayoutMinimo671 } from './afdLayout'

@@ -127,12 +127,20 @@ function dedupeAndSort(records: FirebaseTimeRecord[], limitCount?: number): Fire
   return typeof limitCount === 'number' ? sorted.slice(0, limitCount) : sorted;
 }
 
-const USER_RECORD_QUERIES: Array<{ collectionName: 'timeRecords' | 'marcacoes'; field: string }> = [
+const CANONICAL_QUERIES: Array<{ collectionName: 'timeRecords'; field: string }> = [
   { collectionName: 'timeRecords', field: 'authUid' },
   { collectionName: 'timeRecords', field: 'userId' },
-  { collectionName: 'timeRecords', field: 'usuarioId' },
+  { collectionName: 'timeRecords', field: 'usuarioId' }
+];
+
+const LEGACY_QUERIES: Array<{ collectionName: 'marcacoes'; field: string }> = [
   { collectionName: 'marcacoes', field: 'authUid' },
   { collectionName: 'marcacoes', field: 'usuarioId' }
+];
+
+const USER_RECORD_QUERIES: Array<{ collectionName: 'timeRecords' | 'marcacoes'; field: string }> = [
+  ...CANONICAL_QUERIES,
+  ...LEGACY_QUERIES
 ];
 
 export function useFirebaseTimeRecords() {
@@ -149,17 +157,38 @@ export function useFirebaseTimeRecords() {
     userId: string,
     limitCount?: number
   ): Promise<FirebaseTimeRecord[]> => {
-    const snapshots = await Promise.allSettled(
-      USER_RECORD_QUERIES.map(({ collectionName, field }) => {
+    // 1. Prioriza consulta na coleção canônica timeRecords
+    const canonicalSnapshots = await Promise.allSettled(
+      CANONICAL_QUERIES.map(({ collectionName, field }) => {
         const q = query(collection(db, collectionName), where(field, '==', userId));
         return getDocs(q).then((snapshot) => ({ snapshot, collectionName }));
       })
     );
 
     const loaded: FirebaseTimeRecord[] = [];
-    snapshots.forEach((result) => {
+    canonicalSnapshots.forEach((result) => {
       if (result.status !== 'fulfilled') return;
+      const { snapshot, collectionName } = result.value;
+      snapshot.forEach((document) => {
+        loaded.push(normalizeRecord(document.id, document.data(), collectionName, userId));
+      });
+    });
 
+    // 2. Se encontrou registros canônicos, devolve imediatamente sem onerar o Firestore
+    if (loaded.length > 0) {
+      return dedupeAndSort(loaded, limitCount);
+    }
+
+    // 3. Fallback apenas se a conta for legada e ainda não possuir timeRecords
+    const legacySnapshots = await Promise.allSettled(
+      LEGACY_QUERIES.map(({ collectionName, field }) => {
+        const q = query(collection(db, collectionName), where(field, '==', userId));
+        return getDocs(q).then((snapshot) => ({ snapshot, collectionName }));
+      })
+    );
+
+    legacySnapshots.forEach((result) => {
+      if (result.status !== 'fulfilled') return;
       const { snapshot, collectionName } = result.value;
       snapshot.forEach((document) => {
         loaded.push(normalizeRecord(document.id, document.data(), collectionName, userId));

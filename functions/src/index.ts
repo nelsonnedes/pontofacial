@@ -6,6 +6,7 @@ import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
 import { createSocket } from "dgram";
 import { createHash, timingSafeEqual } from "crypto";
+import { isBiometricServiceConfigured } from "./services/biometrics";
 
 // Configurar região global
 setGlobalOptions({ region: "us-east1" });
@@ -512,9 +513,13 @@ function assertTrustedServerBiometricVerification(): void {
     return;
   }
 
+  if (isBiometricServiceConfigured()) {
+    return;
+  }
+
   throw new HttpsError(
     "failed-precondition",
-    "Verificacao biometrica server/provider e obrigatoria em producao e ainda nao esta configurada para markPoint"
+    "Verificacao biometrica server/provider e obrigatoria em producao e BIOMETRIC_SERVICE_URL ainda nao esta configurada para markPoint"
   );
 }
 
@@ -2123,7 +2128,9 @@ export const markPoint = onCall(CALLABLE_SECURITY_OPTIONS, async (request) => {
   const idempotencyRef = db
     .collection("pointRequests")
     .doc(`${request.auth.uid}_${clientRecordId}`);
-  const sequenceRef = db.collection("sequences").doc("nsr");
+  // Particionamento de NSR por empresa (P1-1): evita contenção de 1 req/s no singleton global
+  const tenantSequenceId = empresaId ? `nsr_${sanitizeDocId(empresaId)}` : "nsr";
+  const sequenceRef = db.collection("sequences").doc(tenantSequenceId);
   const timeRecordRef = db.collection("timeRecords").doc();
   const legacyRecordRef = db.collection("marcacoes").doc(timeRecordRef.id);
 
@@ -2260,6 +2267,14 @@ export const markPoint = onCall(CALLABLE_SECURITY_OPTIONS, async (request) => {
         deviceInfo,
         metadata,
         nsr,
+        receipt: {
+          hashSha256: createHash("sha256")
+            .update(`EMPREGADOR:${empresaId || ""}|COLABORADOR:${employeeId}|DATA_HORA:${recordedAt.toDate().toISOString()}|NSR:${nsr}|TIPO:${type}`)
+            .digest("hex")
+            .toUpperCase(),
+          generatedAt: recordedAt,
+          version: "portaria-671-v1"
+        },
         origem: "server-mark-point",
         syncVersion: "3.0",
         processed: true,
@@ -2304,6 +2319,7 @@ export const markPoint = onCall(CALLABLE_SECURITY_OPTIONS, async (request) => {
         employeeId,
         empresaId,
         nsr,
+        receiptHash: baseRecord.receipt.hashSha256,
         duplicate: false
       };
     });
@@ -2674,19 +2690,29 @@ export const signAfd = onRequest(LEGAL_SIGNATURE_REQUEST_OPTIONS, async (req, re
       return;
     }
 
-    const empresaData = empresaDoc.data();
+    const empresaData = empresaDoc.data() || {};
 
-    // Buscar registros de ponto no período
-    const marcacoesQuery = await db
-      .collection("marcacoes")
+    // Buscar registros de ponto no período (prioriza modelo canônico timeRecords com fallback)
+    let marcacoesQueryDocs = (await db
+      .collection("timeRecords")
       .where("empresaId", "==", empresaId)
       .where("dataHoraTZ", ">=", new Date(startDate))
       .where("dataHoraTZ", "<=", new Date(endDate))
       .orderBy("dataHoraTZ")
-      .get();
+      .get()).docs;
 
-    // Gerar conteúdo AFD
-    const afdContent = await generateAFDContent(empresaData, marcacoesQuery.docs);
+    if (marcacoesQueryDocs.length === 0) {
+      marcacoesQueryDocs = (await db
+        .collection("marcacoes")
+        .where("empresaId", "==", empresaId)
+        .where("dataHoraTZ", ">=", new Date(startDate))
+        .where("dataHoraTZ", "<=", new Date(endDate))
+        .orderBy("dataHoraTZ")
+        .get()).docs;
+    }
+
+    // Gerar conteúdo AFD mantendo integridade dos NSRs
+    const afdContent = await generateAFDContent(empresaData, marcacoesQueryDocs);
 
     const afdBuffer = Buffer.from(afdContent, "utf8");
     const hash = createArtifactHash(afdBuffer);
@@ -2724,7 +2750,7 @@ export const signAfd = onRequest(LEGAL_SIGNATURE_REQUEST_OPTIONS, async (req, re
       metadata: {
         startDate,
         endDate,
-        recordCount: marcacoesQuery.size
+        recordCount: marcacoesQueryDocs.length
       }
     });
 
@@ -2739,7 +2765,7 @@ export const signAfd = onRequest(LEGAL_SIGNATURE_REQUEST_OPTIONS, async (req, re
           unsignedDocument: `gs://${bucket.name}/${file.name}`,
           jobId: signatureResult.jobId,
           actionRequired: signatureResult.actionRequired,
-          recordCount: marcacoesQuery.size,
+          recordCount: marcacoesQueryDocs.length,
           generatedAt: new Date().toISOString()
         }
       });
@@ -2776,7 +2802,7 @@ export const signAfd = onRequest(LEGAL_SIGNATURE_REQUEST_OPTIONS, async (req, re
         signatureFileName,
         downloadUrl: `gs://${bucket.name}/${file.name}`,
         signatureDownloadUrl: `gs://${bucket.name}/${signatureFile.name}`,
-        recordCount: marcacoesQuery.size,
+        recordCount: marcacoesQueryDocs.length,
         generatedAt: new Date().toISOString(),
         signedAt: signatureResult.signedAt
       }
@@ -3065,37 +3091,68 @@ export const timeRecordWebhook = onRequest(WEBHOOK_REQUEST_OPTIONS, async (req, 
   }
 });
 
-// P1-1: AFD agora reserva bloco único de NSR — 1 transação vs N (Menos é Mais, sem race/gap)
-async function generateAFDContent(empresaData: any, marcacoes: any[]): Promise<string> {
+// P1-1: AFD agora respeita o NSR gravado no registro original e particiona por tenant
+interface AfdRecordData {
+  dataHoraTZ?: { toDate?: () => Date } | string | number | Date;
+  timestamp?: string | number | Date;
+  nsr?: number;
+  usuarioId?: string;
+  employeeId?: string;
+  userId?: string;
+}
+
+async function generateAFDContent(
+  empresaData: { cnpj?: string; razaoSocial?: string; nome?: string },
+  marcacoes: Array<{ data: () => AfdRecordData }>
+): Promise<string> {
   const lines: string[] = [];
-  const totalNSR = 2 + marcacoes.length; // cabeçalho + marcações + rodapé
-  const startNSR = await reserveNSR(totalNSR);
-  let offset = 0;
-  lines.push(`1${(startNSR + offset++).toString().padStart(9, "0")}${empresaData.cnpj.replace(/\D/g, "").padStart(14, "0")}${empresaData.razaoSocial.padEnd(150, " ")}${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}`);
+  const cnpjClean = (empresaData.cnpj || "").replace(/\D/g, "").padStart(14, "0");
+  const razaoSocialPadded = (empresaData.razaoSocial || empresaData.nome || "").padEnd(150, " ").slice(0, 150);
+  const nowIso = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
+
+  // Cabeçalho (Registro 1): NSR 1 ou primeiro sequencial
+  lines.push(`1${(1).toString().padStart(9, "0")}${cnpjClean}${razaoSocialPadded}${nowIso}`);
+
+  let fallbackSeq = 2;
   for (const marcacao of marcacoes) {
     const data = marcacao.data();
-    const dataHora = new Date(data.dataHoraTZ.toDate()).toISOString().slice(0, 19).replace(/[-:T]/g, "");
-    lines.push(`3${(startNSR + offset++).toString().padStart(9, "0")}${data.usuarioId.padEnd(12, " ")}${dataHora}`);
+    const tz = data.dataHoraTZ;
+    const rawDate = tz && typeof tz === "object" && "toDate" in tz && typeof tz.toDate === "function"
+      ? tz.toDate()
+      : (typeof tz === "string" || typeof tz === "number" || tz instanceof Date ? tz : (data.timestamp || Date.now()));
+    const dataHora = new Date(rawDate).toISOString().slice(0, 19).replace(/[-:T]/g, "");
+
+    // Prioriza o NSR oficial gravado no momento da batida; se não houver, usa sequencial
+    const nsrValue = typeof data.nsr === "number" && data.nsr > 0 ? data.nsr : fallbackSeq++;
+    const userIdPadded = String(data.usuarioId || data.employeeId || data.userId || "").padEnd(12, " ").slice(0, 12);
+    lines.push(`3${nsrValue.toString().padStart(9, "0")}${userIdPadded}${dataHora}`);
   }
-  lines.push(`9${(startNSR + offset).toString().padStart(9, "0")}${lines.length.toString().padStart(9, "0")}`);
+
+  // Rodapé (Registro 9): Total de linhas
+  const totalLinhas = lines.length + 1;
+  const ultimoNsr = totalLinhas;
+  lines.push(`9${ultimoNsr.toString().padStart(9, "0")}${totalLinhas.toString().padStart(9, "0")}`);
   return lines.join("\r\n");
 }
 
-// Função auxiliar para obter próximo NSR (único ponto) — mantida para API externa e testes
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-export async function getNextNSR(): Promise<number> {
-  return reserveNSR(1);
+// Função auxiliar para obter próximo NSR (com suporte opcional a tenantId)
+export async function getNextNSR(tenantId?: string): Promise<number> {
+  return reserveNSR(1, tenantId);
 }
 
-// P1-1: Reserva atômica de bloco de NSR — evita N transações e duplicatas sob concorrência
-async function reserveNSR(count: number): Promise<number> {
+// P1-1: Reserva atômica de bloco de NSR particionada por tenant — evita contenção transacional
+async function reserveNSR(count: number, tenantId?: string): Promise<number> {
   if (count <= 0) throw new HttpsError("invalid-argument", "count NSR inválido");
-  const nsrDoc = db.collection("sequences").doc("nsr");
+  const docId = tenantId ? `nsr_${sanitizeDocId(tenantId)}` : "nsr";
+  const nsrDoc = db.collection("sequences").doc(docId);
   return db.runTransaction(async (transaction) => {
     const doc = await transaction.get(nsrDoc);
     const currentNSR = doc.exists ? (doc.data()?.value || 0) : 0;
     const nextNSR = currentNSR + count;
-    transaction.set(nsrDoc, { value: nextNSR }, { merge: true });
+    transaction.set(nsrDoc, {
+      value: nextNSR,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
     return currentNSR + 1; // primeiro do bloco
   });
 }
