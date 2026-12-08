@@ -1,6 +1,5 @@
 'use client';
 
-import { RealFacialRecognition, type RealFaceEmbedding } from '@/lib/real-facial-recognition';
 import {
   assertProductionBiometricRuntime,
   getBiometricRuntimeBlockers,
@@ -31,12 +30,8 @@ export function normalizeEmbeddingDescriptor(
   if (source.length > targetLength) {
     normalized.set(source.subarray(0, targetLength));
   } else {
+    // Normalização padrão sem distorção sintética
     normalized.set(source);
-    for (let i = source.length; i < targetLength; i++) {
-      const baseIndex = i % source.length;
-      const scalingFactor = 1 + i / (targetLength * 5);
-      normalized[i] = source[baseIndex] * scalingFactor;
-    }
   }
 
   let norm = 0;
@@ -58,8 +53,8 @@ export interface OptimizedFaceEmbedding {
   descriptor: Float32Array;
   confidence: number;
   timestamp: number;
-  method: 'real_facial_features' | 'processed' | 'stored' | 'captured_average';
-  characteristics?: RealFaceEmbedding['characteristics'];
+  method: 'real_facial_features' | 'processed' | 'stored' | 'captured_average' | 'face_api_descriptor';
+  characteristics?: Record<string, number>;
 }
 
 type DetectionBox = { x: number; y: number; width: number; height: number };
@@ -87,7 +82,6 @@ class OptimizedFaceRecognition {
   private initialized = false;
   private initializing = false;
   private initPromise: Promise<boolean> | null = null;
-  private realEngine = RealFacialRecognition.getInstance();
   private worker: Worker | null = null;
   private workerPromises = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   private nextRequestId = 1;
@@ -305,7 +299,7 @@ class OptimizedFaceRecognition {
   }
 
   private async extractEmbeddingFromFace(
-    imageElement: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+    _imageElement: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
     detection: FaceDetectionResult
   ): Promise<OptimizedFaceEmbedding | null> {
     try {
@@ -321,23 +315,11 @@ class OptimizedFaceRecognition {
         };
       }
 
-      // Fallback para o motor simulado local
-      const realEmbedding = this.realEngine.generateRealFacialEmbedding(imageElement, {
-        boundingBox: detection.box,
-        confidence: detection.confidence
-      });
-
-      const descriptor512 = this.expandTo512Dimensions(Float32Array.from(realEmbedding.descriptor));
-
-      return {
-        descriptor: descriptor512,
-        confidence: detection.confidence,
-        timestamp: Date.now(),
-        method: 'real_facial_features',
-        characteristics: realEmbedding.characteristics
-      };
+      // Sem descritor neural real do modelo, rejeitar em vez de usar heurística manual
+      console.warn('⚠️ Detecção sem descritor neural disponível.');
+      return null;
     } catch (error) {
-      console.error('❌ Erro ao extrair embedding real:', error);
+      console.error('❌ Erro ao extrair embedding facial:', error);
       return null;
     }
   }
