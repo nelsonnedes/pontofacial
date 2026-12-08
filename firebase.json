@@ -149,8 +149,8 @@
   "functions": {
     "source": "functions",
     "predeploy": [
-      "pnpm --filter functions lint",
-      "pnpm --filter functions build"
+      "npm --prefix functions run lint",
+      "npm --prefix functions run build"
     ]
   },
   "emulators": {
